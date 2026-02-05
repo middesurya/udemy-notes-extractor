@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "udemy-notes"
+version = "0.1.0"
+description = "Extract notes from Udemy courses using Claude AI"
+requires-python = ">=3.10"
+dependencies = [
+    "playwright>=1.40.0",
+    "anthropic>=0.18.0",
+    "typer>=0.9.0",
+    "rich>=13.0.0",
+    "pydantic>=2.5.0",
+    "pydantic-settings>=2.1.0",
+    "httpx>=0.26.0",
+    "aiosqlite>=0.19.0",
+    "tenacity>=8.2.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+udemy-notes = "udemy_notes.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/udemy_notes"]

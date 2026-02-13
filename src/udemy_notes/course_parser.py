@@ -1,116 +1,143 @@
-"""Parse Udemy course structure."""
+"""Parse Udemy course structure via API interception."""
 import re
 import asyncio
-from playwright.async_api import Page
+import json
+from playwright.async_api import Page, BrowserContext
 from rich.console import Console
 
 from .models import Course, Section, Lecture
 
 console = Console()
 
-class CourseParser:
-    # Selectors
-    COURSE_TITLE = 'h1[data-purpose="lead-title"]'
-    INSTRUCTOR = '[data-purpose="instructor-name-top"] a'
-    CURRICULUM = '[data-purpose="curriculum-section-container"]'
-    SECTION_TITLE = '[data-purpose="section-panel-title"]'
-    SECTION_TOGGLE = '[data-purpose="section-panel-title"]'
-    LECTURE_ITEM = '[data-purpose="curriculum-item-link"]'
-    LECTURE_TITLE = '[data-purpose="item-title"]'
+COURSE_SLUG = "complete-mcp-bootcamp-build-next-gen-ai-agents-with-mcp"
 
-    def __init__(self, page: Page):
+
+class CourseParser:
+    def __init__(self, page: Page, context: BrowserContext):
         self.page = page
+        self.context = context
 
     async def parse(self, course_url: str) -> Course:
-        """Parse course structure from URL."""
+        """Parse course structure by intercepting the curriculum API response."""
         console.print(f"[blue]Parsing course: {course_url}[/blue]")
-        await self.page.goto(course_url)
-        await self.page.wait_for_selector(self.CURRICULUM, timeout=15000)
 
-        # Extract metadata
-        title = await self._get_text(self.COURSE_TITLE) or "Unknown Course"
-        instructor = await self._get_text(self.INSTRUCTOR) or "Unknown"
-        course_id = self._extract_course_id(course_url)
+        course_slug = self._extract_slug(course_url)
+        curriculum_data = {}
+        course_info = {}
 
-        # Expand all sections
-        await self._expand_all_sections()
-
-        # Parse sections
-        sections = await self._parse_sections()
-
-        course = Course(
-            id=course_id,
-            title=title.strip(),
-            url=course_url,
-            instructor=instructor.strip(),
-            sections=sections
-        )
-        console.print(f"[green]Found {course.total_lectures} lectures in {len(sections)} sections[/green]")
-        return course
-
-    async def _get_text(self, selector: str) -> str | None:
-        """Get text content from selector."""
-        try:
-            elem = await self.page.wait_for_selector(selector, timeout=5000)
-            return await elem.text_content() if elem else None
-        except:
-            return None
-
-    def _extract_course_id(self, url: str) -> str:
-        """Extract course ID from URL."""
-        match = re.search(r'/course/([^/]+)', url)
-        return match.group(1) if match else "unknown"
-
-    async def _expand_all_sections(self) -> None:
-        """Expand all collapsed sections."""
-        toggles = await self.page.query_selector_all(self.SECTION_TOGGLE)
-        for toggle in toggles:
+        async def handle_response(response):
+            url = response.url
             try:
-                aria_expanded = await toggle.get_attribute('aria-expanded')
-                if aria_expanded == 'false':
-                    await toggle.click()
-                    await asyncio.sleep(0.3)
+                if "subscriber-curriculum-items" in url and response.status == 200:
+                    curriculum_data["body"] = await response.json()
+                if (
+                    "/api-2.0/courses/" in url
+                    and "fields[course]=title" in url
+                    and response.status == 200
+                ):
+                    course_info["body"] = await response.json()
             except:
                 pass
 
-    async def _parse_sections(self) -> list[Section]:
-        """Parse all sections."""
+        self.page.on("response", handle_response)
+
+        # Navigate to course player which triggers the API calls
+        learn_url = f"https://www.udemy.com/course/{course_slug}/learn/"
+        await self.page.goto(learn_url, wait_until="domcontentloaded", timeout=60000)
+
+        # Wait for API responses
+        for _ in range(30):
+            if "body" in curriculum_data:
+                break
+            await asyncio.sleep(1)
+
+        self.page.remove_listener("response", handle_response)
+
+        if "body" not in curriculum_data:
+            raise RuntimeError(
+                "Failed to intercept curriculum API. "
+                "Make sure you're enrolled in the course."
+            )
+
+        # Extract course metadata
+        info = course_info.get("body", {})
+        title = info.get("title", "Unknown Course")
+        instructor = "Unknown"
+        instructors = info.get("visible_instructors", [])
+        if instructors:
+            instructor = instructors[0].get("display_name", "Unknown")
+
+        # Parse curriculum
+        sections = self._parse_curriculum(
+            curriculum_data["body"], course_slug
+        )
+
+        # Get numeric course ID from API response
+        numeric_id = str(info.get("id", course_slug))
+
+        course = Course(
+            id=numeric_id,
+            title=title.strip(),
+            url=course_url,
+            instructor=instructor.strip(),
+            sections=sections,
+        )
+        console.print(
+            f"[green]Found {course.total_lectures} lectures in "
+            f"{len(sections)} sections[/green]"
+        )
+        return course
+
+    def _parse_curriculum(
+        self, data: dict, course_slug: str
+    ) -> list[Section]:
+        """Parse the curriculum API response into sections and lectures."""
         sections = []
-        section_containers = await self.page.query_selector_all(self.CURRICULUM)
+        current_section = None
 
-        for idx, container in enumerate(section_containers):
-            title_elem = await container.query_selector(self.SECTION_TITLE)
-            title = await title_elem.text_content() if title_elem else f"Section {idx + 1}"
+        for item in data.get("results", []):
+            _class = item.get("_class", "")
 
-            lectures = await self._parse_lectures(container)
-            sections.append(Section(
-                id=str(idx),
-                title=title.strip(),
-                lectures=lectures
-            ))
+            if _class == "chapter":
+                current_section = Section(
+                    id=str(item["id"]),
+                    title=item["title"].strip(),
+                )
+                sections.append(current_section)
 
-        return sections
+            elif _class == "lecture" and current_section is not None:
+                asset = item.get("asset", {})
+                asset_type = asset.get("asset_type", "")
 
-    async def _parse_lectures(self, section_elem) -> list[Lecture]:
-        """Parse lectures within a section."""
-        lectures = []
-        items = await section_elem.query_selector_all(self.LECTURE_ITEM)
+                # Only include video lectures (skip articles, quizzes)
+                if asset_type != "Video":
+                    continue
 
-        for item in items:
-            href = await item.get_attribute('href') or ""
-            title_elem = await item.query_selector(self.LECTURE_TITLE)
-            title = await title_elem.text_content() if title_elem else "Unknown"
+                lecture_id = str(item["id"])
+                duration = asset.get("time_estimation", 0)
+                url = (
+                    f"https://www.udemy.com/course/{course_slug}"
+                    f"/learn/lecture/{lecture_id}"
+                )
 
-            lecture_id = self._extract_lecture_id(href)
-            lectures.append(Lecture(
-                id=lecture_id,
-                title=title.strip(),
-                url=f"https://www.udemy.com{href}" if href.startswith('/') else href
-            ))
+                current_section.lectures.append(
+                    Lecture(
+                        id=lecture_id,
+                        title=item["title"].strip(),
+                        url=url,
+                        duration=self._format_duration(duration),
+                    )
+                )
 
-        return lectures
+        # Filter out empty sections
+        return [s for s in sections if s.lectures]
 
-    def _extract_lecture_id(self, url: str) -> str:
-        """Extract lecture ID from URL."""
-        match = re.search(r'/lecture/(\d+)', url)
+    def _extract_slug(self, url: str) -> str:
+        """Extract course slug from URL."""
+        match = re.search(r"/course/([^/]+)", url)
         return match.group(1) if match else "unknown"
+
+    def _format_duration(self, seconds: int) -> str:
+        """Format seconds into mm:ss."""
+        m, s = divmod(seconds, 60)
+        return f"{m}:{s:02d}"

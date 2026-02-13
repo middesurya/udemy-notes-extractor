@@ -74,7 +74,7 @@ class MarkdownCompiler:
                     has_resources = True
                     lines.append(f"**{lecture.title}:**")
                     for r in lecture.resources:
-                        status = "✓" if r.downloaded else "✗"
+                        status = "[x]" if r.downloaded else "[ ]"
                         lines.append(f"- {status} {r.name} ({r.file_type})")
 
         if not has_resources:

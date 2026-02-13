@@ -26,8 +26,6 @@ def login():
 
 async def _login(settings):
     browser = UdemyBrowser(settings)
-    # Force non-headless for login
-    browser.settings.headless = False
     await browser.start()
     try:
         await browser.login_interactive()
@@ -45,8 +43,6 @@ def extract(
     """Extract notes from a Udemy course."""
     settings = get_settings()
     settings.output_dir = output
-    if no_headless:
-        settings.headless = False
 
     asyncio.run(_extract(settings, course_url, resume, not no_resources))
 
@@ -70,17 +66,20 @@ async def _extract(settings, course_url: str, resume: bool, download_resources: 
                 console.print("[red]Session expired. Please login again.[/red]")
                 return
 
-        console.print("[green]✓ Authenticated[/green]")
+        console.print("[green]OK - Authenticated[/green]")
 
         # Parse course
-        parser = CourseParser(browser.page)
+        parser = CourseParser(browser.page, browser.context)
         course = await parser.parse(course_url)
         db.save_course(course)
 
         # Process lectures
-        extractor = TranscriptExtractor(browser.page)
+        extractor = TranscriptExtractor(browser.page, int(course.id))
         downloader = ResourceDownloader(browser.page, settings.output_dir) if download_resources else None
         claude = ClaudeClient(settings)
+
+        skipped = 0
+        processed = 0
 
         with Progress(
             SpinnerColumn(),
@@ -102,19 +101,20 @@ async def _extract(settings, course_url: str, resume: bool, download_resources: 
                             lecture.transcript = transcript
                             lecture.notes = notes
                             progress.advance(task)
+                            processed += 1
                             continue
 
-                    # Extract transcript
+                    # Extract transcript via API
                     try:
-                        lecture.transcript = await extractor.extract(lecture.url)
+                        lecture.transcript = await extractor.extract(lecture.id)
                         db.update_lecture(lecture.id, LectureStatus.TRANSCRIPT_EXTRACTED,
                                          transcript=lecture.transcript)
                     except TranscriptError as e:
-                        console.print(f"\n[red]ERROR: No transcript for '{lecture.title}'[/red]")
-                        console.print(f"[red]Lecture URL: {lecture.url}[/red]")
-                        console.print(f"[red]Details: {e}[/red]")
+                        console.print(f"\n[yellow]SKIP: No transcript for '{lecture.title}' - {e}[/yellow]")
                         db.update_lecture(lecture.id, LectureStatus.FAILED)
-                        raise typer.Exit(1)
+                        skipped += 1
+                        progress.advance(task)
+                        continue
 
                     # Download resources
                     if downloader:
@@ -130,6 +130,7 @@ async def _extract(settings, course_url: str, resume: bool, download_resources: 
 
                     db.update_lecture(lecture.id, LectureStatus.COMPLETED,
                                      transcript=lecture.transcript, notes=lecture.notes)
+                    processed += 1
                     progress.advance(task)
 
                     # Rate limiting
@@ -140,7 +141,8 @@ async def _extract(settings, course_url: str, resume: bool, download_resources: 
         content = compiler.compile(course)
         filepath = compiler.save(course, content)
 
-        console.print(f"\n[bold green]✓ Notes saved to: {filepath}[/bold green]")
+        console.print(f"\n[bold green]OK - Notes saved to: {filepath}[/bold green]")
+        console.print(f"[dim]Processed: {processed}, Skipped: {skipped}[/dim]")
 
     finally:
         await browser.close()
